@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 
 /// One layout is shared by the table's height delegate and its reusable native cell.
 @MainActor
@@ -115,6 +114,20 @@ final class MessageTableCellView: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func releaseContent() {
+        rowLayout = nil
+        onToggle = nil
+        iconButton.appIcon = nil
+        iconButton.onDelete = nil
+        contentViews.forEach { $0.removeFromSuperview() }
+        contentViews.removeAll()
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        releaseContent()
+    }
+
     func configure(layout: MessageRowLayout, icon: NSImage?, highlighted: Bool, isLast: Bool, onDelete: @escaping () -> Void, onToggle: @escaping () -> Void) {
         self.onToggle = onToggle
         iconButton.appIcon = icon
@@ -131,7 +144,7 @@ final class MessageTableCellView: NSTableCellView {
             case .text(let text, let frame):
                 addText(text, frame: frame, selectable: true)
             case .image(let url, let altText, let frame):
-                let image = MessageImageButton(url: url, altText: altText)
+                let image = MessageImageButton(url: url, altText: altText, frame: frame)
                 image.frame = frame
                 addContent(image)
             }
@@ -271,13 +284,16 @@ final class MessageFooterView: NSTableCellView {
 
 private final class MessageImageButton: NSButton {
     private let url: URL
+    private let altText: String
+    private var requestedScale: CGFloat?
     private let preview = NSImageView()
     private let placeholder = NSTextField(wrappingLabelWithString: "")
     private var downloadTask: Task<Void, Never>?
 
-    init(url: URL, altText: String) {
+    init(url: URL, altText: String, frame: NSRect) {
         self.url = url
-        super.init(frame: .zero)
+        self.altText = altText
+        super.init(frame: frame)
         isBordered = false
         title = ""
         target = self
@@ -288,64 +304,80 @@ private final class MessageImageButton: NSButton {
         layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.2).cgColor
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.imageAlignment = .alignLeft
+        preview.wantsLayer = true
+        preview.layer?.cornerRadius = 10
+        preview.layer?.masksToBounds = true
         addSubview(preview)
         placeholder.stringValue = "◻︎"
         placeholder.alignment = .center
         placeholder.textColor = .secondaryLabelColor
         addSubview(placeholder)
         setAccessibilityLabel(altText.isEmpty ? url.absoluteString : altText)
-        downloadTask = Task { [weak self] in
-            do {
-                let downloaded = try await Self.downloadPreview(from: url)
-                try Task.checkCancellation()
-                guard let self else { return }
-                switch downloaded {
-                case .thumbnail(let image):
-                    self.preview.image = NSImage(cgImage: image, size: .zero)
-                case .original(let data):
-                    guard let image = NSImage(data: data) else { throw URLError(.cannotDecodeContentData) }
-                    self.preview.image = image
-                }
-                self.placeholder.isHidden = true
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.placeholder.stringValue = altText.isEmpty ? "◻︎" : altText
-            }
-        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     deinit { downloadTask?.cancel() }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            downloadTask?.cancel()
+            downloadTask = nil
+            requestedScale = nil
+            preview.image = nil
+            placeholder.isHidden = false
+        } else {
+            loadPreviewIfNeeded()
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        loadPreviewIfNeeded()
+    }
+
+    private func loadPreviewIfNeeded() {
+        guard let window, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window.backingScaleFactor
+        guard requestedScale != scale else { return }
+        requestedScale = scale
+        downloadTask?.cancel()
+        let url = url
+        let size = bounds.size
+        let altText = altText
+        downloadTask = Task { [weak self] in
+            do {
+                let image = try await ImagePreviewLoader.load(from: url, fitting: size, scale: scale)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.preview.image = NSImage(cgImage: image, size: .zero)
+                self.placeholder.isHidden = true
+                self.layer?.backgroundColor = nil
+                self.needsLayout = true
+                self.downloadTask = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.placeholder.stringValue = altText.isEmpty ? "◻︎" : altText
+                self?.downloadTask = nil
+            }
+        }
+    }
+
     override func layout() {
         super.layout()
-        preview.frame = bounds
+        // Keep the row's reserved space, but clip only the aspect-fitted image.
+        if let size = preview.image?.size, size.width > 0, size.height > 0 {
+            let scale = min(bounds.width / size.width, bounds.height / size.height)
+            preview.frame = NSRect(
+                x: bounds.minX, y: bounds.midY - size.height * scale / 2,
+                width: size.width * scale, height: size.height * scale
+            )
+        } else {
+            preview.frame = bounds
+        }
         placeholder.frame = NSRect(x: 8, y: bounds.midY - 20, width: max(0, bounds.width - 16), height: 40)
     }
 
     @objc private func openImage() { NSWorkspace.shared.open(url) }
 
-    private enum DownloadedPreview: Sendable {
-        case thumbnail(CGImage)
-        case original(Data)
-    }
-
-    @concurrent
-    private static func downloadPreview(from url: URL) async throws -> DownloadedPreview {
-        let (data, response) = try await URLSession.shared.data(from: url)
-        try Task.checkCancellation()
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        if let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1536
-              ] as CFDictionary) {
-            return .thumbnail(image)
-        }
-        return .original(data)
-    }
 }

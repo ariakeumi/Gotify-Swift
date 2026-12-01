@@ -140,7 +140,8 @@ func runNativeMessageListTests(_ viewModel: MainViewModel) async throws {
 
     viewModel.mainWindowWillClose()
     layout()
-    precondition(controller.messages.count == 8 && controller.tableView.numberOfRows == 8)
+    precondition(controller.messages.count == viewModel.statusBarMessageCount
+        && controller.tableView.numberOfRows == viewModel.statusBarMessageCount)
     controller.stop()
     print("PASS: closing releases native history rows and stops pending list work")
 }

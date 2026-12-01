@@ -21,6 +21,19 @@ struct SettingsView: View {
                 }
             }
 
+            Picker(
+                L10n.text("settings.statusbar_message_count"),
+                selection: Binding(
+                    get: { viewModel.statusBarMessageCount },
+                    set: { viewModel.setStatusBarMessageCount($0) }
+                )
+            ) {
+                ForEach(AppSettings.statusBarMessageCountRange, id: \.self) { count in
+                    Text(count.formatted()).tag(count)
+                }
+            }
+            .accessibilityLabel(L10n.text("settings.statusbar_message_count"))
+
             Toggle(
                 L10n.text("settings.launch_at_login"),
                 isOn: Binding(

@@ -1,5 +1,4 @@
 import SwiftUI
-import ImageIO
 
 struct MarkdownMessageView: View {
     let message: String
@@ -76,72 +75,46 @@ private struct MarkdownImagePreview: View {
     let fontSize: Double
     let height: CGFloat
 
+    @Environment(\.displayScale) private var displayScale
     @State private var phase: AsyncImagePhase = .empty
 
+    private struct PreviewRequest: Equatable {
+        let size: CGSize
+        let scale: CGFloat
+    }
+
     var body: some View {
-        Group {
-            switch phase {
-            case .empty:
-                placeholderImage(iconName: "photo")
-            case .success(let image):
-                image
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: height, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-            case .failure:
-                placeholderImage(iconName: "photo.slash", caption: altText)
-            @unknown default:
-                placeholderImage(iconName: "photo")
+        GeometryReader { geometry in
+            let request = PreviewRequest(size: geometry.size, scale: displayScale)
+            Group {
+                switch phase {
+                case .empty:
+                    placeholderImage(iconName: "photo")
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: height, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                case .failure:
+                    placeholderImage(iconName: "photo.slash", caption: altText)
+                @unknown default:
+                    placeholderImage(iconName: "photo")
+                }
+            }
+            .task(id: request) {
+                guard request.size.width > 0, request.size.height > 0 else { return }
+                do {
+                    let bitmap = try await ImagePreviewLoader.load(from: url, fitting: request.size, scale: request.scale)
+                    try Task.checkCancellation()
+                    phase = .success(Image(decorative: bitmap, scale: request.scale))
+                } catch {
+                    if !Task.isCancelled { phase = .failure(error) }
+                }
             }
         }
         // Loading or failing an image must not resize its row while scrolling.
         .frame(height: height)
-        .task {
-            guard case .empty = phase else { return }
-            do {
-                let preview = try await Self.downloadPreview(from: url)
-                try Task.checkCancellation()
-                switch preview {
-                case .thumbnail(let bitmap):
-                    phase = .success(Image(decorative: bitmap, scale: 1))
-                case .original(let data):
-                    guard let image = NSImage(data: data) else { throw URLError(.cannotDecodeContentData) }
-                    phase = .success(Image(nsImage: image))
-                }
-            } catch {
-                if !Task.isCancelled {
-                    phase = .failure(error)
-                }
-            }
-        }
-    }
-
-    private enum DownloadedPreview: Sendable {
-        case thumbnail(CGImage)
-        case original(Data)
-    }
-
-    @concurrent
-    private static func downloadPreview(from url: URL) async throws -> DownloadedPreview {
-        let (data, response) = try await URLSession.shared.data(from: url)
-        try Task.checkCancellation()
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-
-        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1536
-        ]
-        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
-           let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
-            return .thumbnail(thumbnail)
-        }
-        return .original(data)
     }
 
     @ViewBuilder

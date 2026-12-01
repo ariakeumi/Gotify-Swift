@@ -87,11 +87,17 @@ private final class MockURLProtocol: URLProtocol {
 
 @main
 private struct HistoryLoadingTests {
+    private static let settingsSuite = "Gotify-Swift.HistoryLoadingTests.\(UUID())"
+
     @MainActor
     static func makeViewModel() -> MainViewModel {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
-        let viewModel = MainViewModel(apiService: GotifyAPIService(session: URLSession(configuration: configuration)))
+        let settings = AppSettings(defaults: UserDefaults(suiteName: settingsSuite)!)
+        let viewModel = MainViewModel(
+            apiService: GotifyAPIService(session: URLSession(configuration: configuration)),
+            settings: settings
+        )
         viewModel.serverURL = "https://history-tests.invalid"
         viewModel.clientToken = "test-token"
         return viewModel
@@ -113,6 +119,7 @@ private struct HistoryLoadingTests {
 
     @MainActor
     static func main() async throws {
+        defer { UserDefaults(suiteName: settingsSuite)?.removePersistentDomain(forName: settingsSuite) }
         let server = MockServer.shared
         server.reset()
         let viewModel = makeViewModel()
@@ -137,14 +144,14 @@ private struct HistoryLoadingTests {
 
         viewModel.mainWindowWillClose()
         precondition(!viewModel.isMainWindowOpen && !viewModel.hasMoreMessages)
-        precondition(viewModel.messages.count == 8 && viewModel.recentStatusBarMessages.count == 8)
+        precondition(viewModel.messages.count == 5 && viewModel.recentStatusBarMessages.count == 5)
         precondition(viewModel.messages.capacity < 30)
         viewModel.loadMoreMessages()
         precondition(server.queries().count == 3)
         viewModel.mainWindowDidOpen()
         try await waitForIdle(viewModel)
         precondition(viewModel.messages.count == 30 && server.queries().last?["since"] == nil)
-        print("PASS: close releases history, retains 8 menu messages, reopen starts from first page")
+        print("PASS: close releases history, retains 5 menu messages, reopen starts from first page")
 
         server.configureNextMessageResponse(delay: 0.25)
         let beforeClose = server.queries().count
@@ -152,7 +159,7 @@ private struct HistoryLoadingTests {
         try await waitUntil({ server.queries().count > beforeClose }, "delayed page request")
         viewModel.mainWindowWillClose()
         try await Task.sleep(nanoseconds: 350_000_000)
-        precondition(viewModel.messages.count == 8 && !viewModel.isLoadingMore)
+        precondition(viewModel.messages.count == 5 && !viewModel.isLoadingMore)
         viewModel.mainWindowDidOpen()
         try await waitForIdle(viewModel)
         precondition(viewModel.messages.count == 30)
@@ -210,14 +217,55 @@ private struct HistoryLoadingTests {
         let background = makeViewModel()
         background.refreshMessages()
         try await waitForIdle(background)
-        precondition(!background.isMainWindowOpen && background.messages.count == 8)
-        precondition(server.queries().first?["limit"] == "8")
-        print("PASS: background refresh only requests and retains 8 messages")
+        precondition(background.statusBarMessageCount == 5)
+        precondition(!background.isMainWindowOpen && background.messages.count == 5)
+        precondition(server.queries().first?["limit"] == "5")
+
+        background.setStatusBarMessageCount(10)
+        try await waitForIdle(background)
+        precondition(background.recentStatusBarMessages.map(\.id) == Array((14...23).reversed()))
+        precondition(server.queries().last?["limit"] == "10")
+        precondition(makeViewModel().statusBarMessageCount == 10)
+
+        let requestsBeforeDecrease = server.queries().count
+        background.setStatusBarMessageCount(11)
+        background.setStatusBarMessageCount(4)
+        precondition(background.statusBarMessageCount == 10)
+        background.setStatusBarMessageCount(5)
+        precondition(background.messages.count == 5 && background.recentStatusBarMessages.count == 5)
+        precondition(server.queries().count == requestsBeforeDecrease)
+        background.mainWindowDidOpen()
+        try await waitForIdle(background)
+        background.setStatusBarMessageCount(7)
+        precondition(background.messages.count == 23 && background.recentStatusBarMessages.count == 7)
+        background.setStatusBarMessageCount(5)
+        print("PASS: menu bar count defaults to 5, persists changes, and bounds only the background snapshot")
+
+        background.selectSidebarApp(1)
+        try await waitForIdle(background)
+        background.setStatusBarMessageCount(10)
+        let expectedRecentIDs = Array((14...23).reversed())
+        try await waitUntil({ background.recentStatusBarMessages.map(\.id) == expectedRecentIDs }, "menu bar backfill")
+        precondition(background.selectedAppID == 1 && !background.isRefreshing)
+        background.setStatusBarMessageCount(5)
+        print("PASS: increasing the menu bar count backfills recent messages while preserving the sidebar filter")
 
         server.reset(count: 90, messageText: "**Bold** [link](https://example.com) and text that wraps when the window gets narrower.\n" + Array(repeating: "A full line of notification text for native row sizing.", count: 12).joined(separator: "\n"))
         let native = makeViewModel()
         native.mainWindowDidOpen()
         try await waitForIdle(native)
         try await runNativeMessageListTests(native)
+
+        server.reset(count: 300, messageText: "**Bold** [link](https://example.com)\n" + Array(repeating: "Long notification text that wraps when the window gets narrower.", count: 12).joined(separator: "\n"))
+        let longHistory = makeViewModel()
+        longHistory.mainWindowDidOpen()
+        try await waitForIdle(longHistory)
+        while longHistory.hasMoreMessages {
+            longHistory.loadMoreMessages()
+            try await waitForIdle(longHistory)
+        }
+        try await runMessageCacheTests(longHistory)
+        longHistory.mainWindowWillClose()
+        try await runImageMemoryTests()
     }
 }

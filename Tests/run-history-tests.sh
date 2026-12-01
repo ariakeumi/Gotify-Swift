@@ -12,6 +12,7 @@ xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx26.2" \
     Gotify-Swift/Views/MessageTableCellView.swift \
     Tests/HistoryLoadingTests.swift \
     Tests/MessageListTests.swift \
+    Tests/MemoryOptimizationTests.swift \
     -o "$build_dir/history-tests"
 "$build_dir/history-tests"
 xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx26.2" \

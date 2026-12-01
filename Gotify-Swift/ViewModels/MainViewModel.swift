@@ -10,7 +10,6 @@ final class MainViewModel: ObservableObject {
     static let allAppsSelectionID = -1
 
     private static let historyPageSize = 30
-    private static let statusBarMessageLimit = 8
 
     @Published private(set) var messages: [GotifyMessage] = []
     @Published private(set) var applications: [GotifyApplication] = []
@@ -24,6 +23,7 @@ final class MainViewModel: ObservableObject {
             settings.messageFontSize = messageFontSize
         }
     }
+    @Published private(set) var statusBarMessageCount: Int
     @Published var focusedMessageID: Int?
     @Published var searchText: String = ""
     @Published private(set) var connectionStatusText: String = L10n.text("connection.idle")
@@ -36,27 +36,32 @@ final class MainViewModel: ObservableObject {
     @Published private(set) var historyLoadError = false
     @Published private(set) var deletingMessageIDs: Set<Int> = []
 
-    private let settings = AppSettings.shared
+    private let settings: AppSettings
     private let socketService = GotifyWebSocketService()
     private let apiService: GotifyAPIService
     private let iconCache = AppIconCache()
-    private var loadingAppIconIDs: Set<Int> = []
+    private var appIconTasks: [Int: Task<Void, Never>] = [:]
+    private var iconLoadGeneration = UUID()
     private var hasStarted = false
     private var currentConnectionState: GotifyWebSocketService.ConnectionState = .idle
     private var maintenanceTask: Task<Void, Never>?
     private var workspaceWakeObserver: NSObjectProtocol?
     private var isBackgroundSyncing = false
     private var historyTask: Task<Void, Never>?
+    private var statusBarBackfillTask: Task<Void, Never>?
     private var historyGeneration = UUID()
     private var nextHistorySince: Int?
     private var connectionGeneration = UUID()
 
-    init(apiService: GotifyAPIService = GotifyAPIService()) {
+    init(apiService: GotifyAPIService = GotifyAPIService(), settings: AppSettings? = nil) {
+        let settings = settings ?? AppSettings.shared
+        self.settings = settings
         self.apiService = apiService
         serverURL = settings.serverURL
         clientToken = settings.clientToken
         launchAtLoginEnabled = Self.currentLaunchAtLoginEnabled()
         messageFontSize = settings.messageFontSize
+        statusBarMessageCount = settings.statusBarMessageCount
 
         socketService.onMessage = { [weak self] message in
             guard let self else { return }
@@ -65,6 +70,26 @@ final class MainViewModel: ObservableObject {
         }
         socketService.onStateChange = { [weak self] state in
             self?.handleConnectionState(state)
+        }
+    }
+
+    func setStatusBarMessageCount(_ count: Int) {
+        guard AppSettings.statusBarMessageCountRange.contains(count), count != statusBarMessageCount else { return }
+        let increased = count > statusBarMessageCount
+        statusBarBackfillTask?.cancel()
+        statusBarBackfillTask = nil
+        statusBarMessageCount = count
+        settings.statusBarMessageCount = count
+
+        if isMainWindowOpen {
+            prefetchStatusBarIcons()
+            if increased && (selectedAppID != Self.allAppsSelectionID || messages.count < count) {
+                backfillStatusBarMessages()
+            }
+        } else if increased {
+            refreshMessages()
+        } else {
+            trimMessagesWhenWindowClosed()
         }
     }
 
@@ -96,11 +121,13 @@ final class MainViewModel: ObservableObject {
         settings.serverURL = serverURL
         settings.clientToken = clientToken
         connectionGeneration = UUID()
+        statusBarBackfillTask?.cancel()
+        statusBarBackfillTask = nil
         selectedAppID = Self.allAppsSelectionID
         messages = []
         applications = []
         appIcons.removeAll()
-        loadingAppIconIDs.removeAll()
+        cancelIconLoading()
         refreshMessages()
         connectIfPossible()
     }
@@ -119,6 +146,8 @@ final class MainViewModel: ObservableObject {
         focusedMessageID = nil
         searchText = ""
         trimMessagesWhenWindowClosed()
+        cancelIconLoading()
+        prefetchStatusBarIcons()
         // 启动后立即关窗时,首页请求可能尚未返回;仅补齐菜单栏的小快照。
         if messages.isEmpty && hasStarted { refreshMessages() }
     }
@@ -133,7 +162,7 @@ final class MainViewModel: ObservableObject {
         hasMoreMessages = windowIsOpen
         historyLoadError = false
         // 保留菜单栏的最近消息,释放上一次浏览的历史。
-        messages = messages.prefix(Self.statusBarMessageLimit).map { $0 }
+        messages = messages.prefix(statusBarMessageCount).map { $0 }
         isRefreshing = true
         historyTask = Task {
             defer {
@@ -146,7 +175,7 @@ final class MainViewModel: ObservableObject {
                 await loadHistoryPage(generation: generation, appID: targetAppID)
             } else {
                 do {
-                    let recent = try await fetchMessageSnapshot(targetCount: Self.statusBarMessageLimit)
+                    let recent = try await fetchMessageSnapshot(targetCount: statusBarMessageCount)
                     guard !Task.isCancelled, historyGeneration == generation else { return }
                     replaceSnapshot(recent, preservingMessagesNewerThan: newestKnownID)
                 } catch {
@@ -213,7 +242,7 @@ final class MainViewModel: ObservableObject {
     }
 
     var recentStatusBarMessages: [GotifyMessage] {
-        messages.prefix(Self.statusBarMessageLimit).map { $0 }
+        messages.prefix(statusBarMessageCount).map { $0 }
     }
 
     func didSelectSidebarApp() {
@@ -253,14 +282,21 @@ final class MainViewModel: ObservableObject {
 
     func loadIconIfNeeded(for appID: Int?) {
         guard let appID else { return }
+        guard needsIcon(for: appID) else { return }
         guard let app = applications.first(where: { $0.id == appID }) else { return }
         guard let imageRef = app.image, !imageRef.isEmpty else { return }
-        if appIcons[appID] != nil || loadingAppIconIDs.contains(appID) { return }
-        loadingAppIconIDs.insert(appID)
-        Task {
-            defer { loadingAppIconIDs.remove(appID) }
+        if appIcons[appID] != nil || appIconTasks[appID] != nil { return }
+        let generation = iconLoadGeneration
+        let serverURL = serverURL
+        let clientToken = clientToken
+        appIconTasks[appID] = Task {
+            defer {
+                if iconLoadGeneration == generation { appIconTasks[appID] = nil }
+            }
             let cacheKey = makeIconCacheKey(serverURL: serverURL, appID: appID, imageRef: imageRef)
-            if let cachedData = await iconCache.load(forKey: cacheKey), let cachedImage = decodeIconImage(from: cachedData) {
+            let cachedData = await iconCache.load(forKey: cacheKey)
+            guard !Task.isCancelled, iconLoadGeneration == generation, needsIcon(for: appID) else { return }
+            if let cachedData, let cachedImage = decodeIconImage(from: cachedData) {
                 appIcons[appID] = cachedImage
                 return
             }
@@ -271,6 +307,7 @@ final class MainViewModel: ObservableObject {
                     appID: appID,
                     imageRef: imageRef
                 )
+                guard !Task.isCancelled, iconLoadGeneration == generation, needsIcon(for: appID) else { return }
                 if let image = decodeIconImage(from: data) {
                     appIcons[appID] = image
                     await iconCache.store(data, forKey: cacheKey)
@@ -279,6 +316,16 @@ final class MainViewModel: ObservableObject {
                 // Keep placeholder icon when unavailable.
             }
         }
+    }
+
+    private func cancelIconLoading() {
+        iconLoadGeneration = UUID()
+        appIconTasks.values.forEach { $0.cancel() }
+        appIconTasks.removeAll()
+    }
+
+    private func needsIcon(for appID: Int) -> Bool {
+        isMainWindowOpen || messages.prefix(statusBarMessageCount).contains { $0.appID == appID }
     }
 
     func deleteMessage(_ message: GotifyMessage) {
@@ -318,7 +365,7 @@ final class MainViewModel: ObservableObject {
 
         do {
             guard let newestKnown = messages.map(\.id).max() else {
-                let recent = try await fetchMessageSnapshot(targetCount: Self.statusBarMessageLimit)
+                let recent = try await fetchMessageSnapshot(targetCount: statusBarMessageCount)
                 guard !Task.isCancelled, connectionGeneration == connection else { return }
                 await ingestSyncedMessages(recent)
                 return
@@ -445,6 +492,22 @@ final class MainViewModel: ObservableObject {
         }
     }
 
+    private func backfillStatusBarMessages() {
+        let count = statusBarMessageCount
+        let connection = connectionGeneration
+        let knownIDs = Set(messages.map(\.id))
+        statusBarBackfillTask = Task {
+            defer {
+                if !Task.isCancelled { statusBarBackfillTask = nil }
+            }
+            guard let recent = try? await fetchMessageSnapshot(targetCount: count),
+                  !Task.isCancelled,
+                  connectionGeneration == connection, statusBarMessageCount == count else { return }
+            let excludedIDs = knownIDs.union(messages.map(\.id)).union(deletingMessageIDs)
+            upsertMessages(recent.filter { !excludedIDs.contains($0.id) })
+        }
+    }
+
     private func fetchMessageSnapshot(targetCount: Int) async throws -> [GotifyMessage] {
         let desiredCount = max(1, targetCount)
         var collected: [GotifyMessage] = []
@@ -507,10 +570,14 @@ final class MainViewModel: ObservableObject {
         mergeApplicationsFromMessages()
     }
 
-    /// 关闭主页后仅保留菜单栏需要的最近 8 条,重新打开时从第一页加载。
+    /// 关闭主页后仅保留菜单栏设置的最近通知,重新打开时从第一页加载。
     private func trimMessagesWhenWindowClosed() {
         guard !isMainWindowOpen else { return }
-        messages = messages.prefix(Self.statusBarMessageLimit).map { $0 }
+        messages = messages.prefix(statusBarMessageCount).map { $0 }
+        let appIDs = Set(messages.compactMap(\.appID))
+        if appIcons.keys.contains(where: { !appIDs.contains($0) }) {
+            appIcons = appIcons.filter { appIDs.contains($0.key) }
+        }
     }
 
     private func mergeApplications(_ incoming: [GotifyApplication]) {
@@ -523,7 +590,7 @@ final class MainViewModel: ObservableObject {
         }
         applications = mergedByID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         mergeApplicationsFromMessages()
-        prefetchIconsForKnownApps()
+        prefetchStatusBarIcons()
     }
 
     private func mergeApplicationsFromMessages() {
@@ -534,7 +601,7 @@ final class MainViewModel: ObservableObject {
             }
         }
         applications = known.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        prefetchIconsForKnownApps()
+        prefetchStatusBarIcons()
     }
 
     private static func sortMessages(_ lhs: GotifyMessage, _ rhs: GotifyMessage) -> Bool {
@@ -573,19 +640,20 @@ final class MainViewModel: ObservableObject {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func prefetchIconsForKnownApps() {
-        for app in applications {
-            loadIconIfNeeded(for: app.id)
+    private func prefetchStatusBarIcons() {
+        // Sidebar and message rows load their icons as they appear.
+        for appID in Set(messages.prefix(statusBarMessageCount).compactMap(\.appID)) {
+            loadIconIfNeeded(for: appID)
         }
     }
 
     private func startMaintenanceLoop() {
         maintenanceTask?.cancel()
         maintenanceTask = Task { [weak self] in
-            guard let self else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
                 guard !Task.isCancelled else { return }
+                guard let self else { return }
                 await self.performMaintenanceTick()
             }
         }
@@ -618,7 +686,7 @@ final class MainViewModel: ObservableObject {
     }
 
     private func decodeIconImage(from data: Data) -> NSImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return NSImage(data: data)
         }
 
@@ -651,6 +719,8 @@ final class MainViewModel: ObservableObject {
     deinit {
         maintenanceTask?.cancel()
         historyTask?.cancel()
+        statusBarBackfillTask?.cancel()
+        appIconTasks.values.forEach { $0.cancel() }
         if let workspaceWakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceWakeObserver)
         }

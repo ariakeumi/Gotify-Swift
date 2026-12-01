@@ -34,6 +34,7 @@ final class MessageListScrollView: NSScrollView {
 
 @MainActor
 final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    static let layoutCacheLimit = 48
     let scrollView = MessageListScrollView()
     let tableView = NSTableView()
     private(set) var messages: [GotifyMessage] = []
@@ -45,7 +46,13 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
     private var fontSize: CGFloat = 14
     private var contentWidth: CGFloat = 0
     private var hasFooter = false
-    private var layouts: [Int: MessageRowLayout] = [:]
+    private(set) var layouts: [Int: MessageRowLayout] = [:]
+    private var layoutAccessOrder: [Int] = []
+    private struct RowMetrics {
+        let height: CGFloat
+        let appName: String
+    }
+    private var rowMetrics: [Int: RowMetrics] = [:]
     private var preparedContent: [Int: MarkdownContent] = [:]
     private var parseTasks: [Int: Task<Void, Never>] = [:]
     private var viewportObserver: NSObjectProtocol?
@@ -97,9 +104,21 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
         if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) }
         viewportObserver = nil
         scrollView.onLayout = nil
+        messages.removeAll()
+        expandedMessageIDs.removeAll()
+        preparedContent.removeAll()
+        clearLayouts()
+        rowMetrics.removeAll()
+        hasFooter = false
+        tableView.reloadData()
+        tableView.delegate = nil
+        tableView.dataSource = nil
+        tableView.target = nil
+        scrollView.documentView = nil
     }
 
     func update(viewModel: MainViewModel) {
+        guard !isStopped else { return }
         self.viewModel = viewModel
         isUpdating = true
         defer {
@@ -121,7 +140,8 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
         })
         var resizedIDs = changedIDs
         for id in Set(oldMessages.keys).subtracting(nextIDs).union(changedIDs) {
-            layouts[id] = nil
+            removeLayout(id)
+            rowMetrics[id] = nil
             preparedContent[id] = nil
             parseTasks.removeValue(forKey: id)?.cancel()
         }
@@ -134,13 +154,18 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
         hasFooter = nextFooter
         if fontSize != viewModel.messageFontSize {
             fontSize = viewModel.messageFontSize
-            layouts.removeAll()
+            clearLayouts()
+            rowMetrics.removeAll()
             resizedIDs.formUnion(nextIDs)
         }
         // App names can arrive after the history, so refresh cached metadata as well.
         let appNames = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, viewModel.appName(for: $0.appID)) })
-        resizedIDs.formUnion(layouts.compactMap { appNames[$0.key] == $0.value.appName ? nil : $0.key })
-        layouts = layouts.filter { appNames[$0.key] == $0.value.appName }
+        let renamedIDs = rowMetrics.compactMap { appNames[$0.key] == $0.value.appName ? nil : $0.key }
+        resizedIDs.formUnion(renamedIDs)
+        for id in renamedIDs {
+            removeLayout(id)
+            rowMetrics[id] = nil
+        }
         if structureChanged {
             tableView.reloadData()
         } else if !resizedIDs.isEmpty {
@@ -162,10 +187,17 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        row < messages.count ? layout(for: messages[row]).height : 40
+        guard row < messages.count else { return 40 }
+        let item = messages[row]
+        return rowMetrics[item.id]?.height ?? layout(for: item).height
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        // Recycled cells must not keep image downloads or decoded bitmaps alive.
+        (rowView.view(atColumn: 0) as? MessageTableCellView)?.releaseContent()
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         if row == messages.count {
@@ -183,16 +215,41 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
     }
 
     private func layout(for item: GotifyMessage) -> MessageRowLayout {
-        if let layout = layouts[item.id] { return layout }
+        if let layout = layouts[item.id] {
+            touchLayout(item.id)
+            return layout
+        }
         let isExpanded = expandedMessageIDs.contains(item.id)
         let content = preparedContent[item.id] ?? item.markdownPreview
-        let layout = MessageRowLayout(
+        let layout = autoreleasepool { MessageRowLayout(
             message: item, content: content, expanded: isExpanded,
             appName: viewModel?.appName(for: item.appID) ?? "", fontSize: fontSize,
             width: max(1, tableView.bounds.width)
-        )
+        ) }
+        if rowMetrics[item.id] == nil {
+            rowMetrics[item.id] = RowMetrics(height: layout.height, appName: layout.appName)
+        }
         layouts[item.id] = layout
+        touchLayout(item.id)
+        if layoutAccessOrder.count > Self.layoutCacheLimit {
+            layouts[layoutAccessOrder.removeFirst()] = nil
+        }
         return layout
+    }
+
+    private func touchLayout(_ id: Int) {
+        layoutAccessOrder.removeAll { $0 == id }
+        layoutAccessOrder.append(id)
+    }
+
+    private func removeLayout(_ id: Int) {
+        layouts[id] = nil
+        layoutAccessOrder.removeAll { $0 == id }
+    }
+
+    private func clearLayouts() {
+        layouts.removeAll()
+        layoutAccessOrder.removeAll()
     }
 
     private func configure(_ cell: MessageTableCellView, at row: Int) {
@@ -233,7 +290,8 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
         contentWidth = width
         tableView.frame.size.width = width
         tableView.tableColumns.first?.width = width
-        layouts.removeAll()
+        clearLayouts()
+        rowMetrics.removeAll()
         if !messages.isEmpty {
             tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: messages.indices))
         }
@@ -279,6 +337,13 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
         }
         let visible = tableView.rows(in: tableView.visibleRect)
         guard visible.location != NSNotFound, visible.length > 0 else { return }
+        let visibleIDs = Set(messages[visible.location..<min(NSMaxRange(visible), messages.count)].map(\.id))
+        // Keep expanded text until it is collapsed, so resizing/revisiting it preserves exact geometry.
+        let retainedIDs = visibleIDs.union(expandedMessageIDs)
+        preparedContent = preparedContent.filter { retainedIDs.contains($0.key) }
+        for id in Array(parseTasks.keys) where !retainedIDs.contains(id) {
+            parseTasks.removeValue(forKey: id)?.cancel()
+        }
         for row in visible.location..<min(NSMaxRange(visible), messages.count) {
             let item = messages[row]
             viewModel.loadIconIfNeeded(for: item.appID)
@@ -318,7 +383,8 @@ final class MessageListController: NSObject, NSTableViewDataSource, NSTableViewD
     }
 
     private func invalidateRow(_ id: Int) {
-        layouts[id] = nil
+        removeLayout(id)
+        rowMetrics[id] = nil
         guard let row = messages.firstIndex(where: { $0.id == id }) else { return }
         tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
         if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? MessageTableCellView {

@@ -16,9 +16,16 @@ struct GotifyMacClientApp: App {
         .defaultSize(width: 860, height: 560)
         .windowResizability(.contentMinSize)
 
+        MenuBarExtra {
+            StatusBarNotificationsView(viewModel: viewModel, appDelegate: appDelegate)
+        } label: {
+            StatusBarIcon(appDelegate: appDelegate)
+        }
+        .menuBarExtraStyle(.window)
+
         Settings {
             SettingsView(viewModel: viewModel)
-                .frame(width: 480, height: 280)
+                .frame(width: 480, height: 310)
         }
     }
 
@@ -54,7 +61,6 @@ private struct MainWindowContent: View {
             viewModel.mainWindowDidOpen()
         }
         .background(MainWindowMarker(appDelegate: appDelegate))
-        .background(MainWindowOpenerBinder(appDelegate: appDelegate, viewModel: viewModel))
     }
 }
 
@@ -84,24 +90,5 @@ private struct MainWindowMarker: NSViewRepresentable {
             super.viewDidMoveToWindow()
             appDelegate.configureMainWindow(window)
         }
-    }
-}
-
-private struct MainWindowOpenerBinder: View {
-    let appDelegate: AppDelegate
-    let viewModel: MainViewModel
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onAppear {
-                appDelegate.setOpenMainWindowHandler {
-                    openWindow(id: "main")
-                }
-                appDelegate.setOpenMessageHandler { messageID in
-                    viewModel.focusMessage(messageID)
-                }
-            }
     }
 }

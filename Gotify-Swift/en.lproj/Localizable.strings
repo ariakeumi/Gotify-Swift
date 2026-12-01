@@ -4,6 +4,7 @@
 "settings.server_url" = "Server URL";
 "settings.client_token" = "Client Token";
 "settings.font_size" = "Font Size";
+"settings.statusbar_message_count" = "Menu Bar Notification Count";
 "settings.launch_at_login" = "Launch at Login";
 "settings.launch_at_login_error" = "Launch Error";
 "settings.connection_status" = "Connection Status";
@@ -29,7 +30,8 @@
 "content.retry_loading" = "Loading failed. Click to retry";
 "search.placeholder" = "Search Notifications";
 "toolbar.refresh" = "Refresh";
-"statusbar.open_main_window" = "Open Main Window";
+"statusbar.recent_notifications" = "Recent Notifications";
+"statusbar.open_main_window" = "Open Gotify";
 "statusbar.quit" = "Quit Gotify";
 "statusbar.no_notifications" = "No Notifications";
 "api.invalid_input" = "Server URL or token is empty";
